@@ -1,0 +1,86 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "beaker-multiverse"
+version = "0.1.0"
+description = "Shared MultiVerse (v1.1.0) benchmark integration core for Beaker agent harness optimization"
+requires-python = ">=3.12"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "beaker-sdk[tracing]>=0.6.8",
+    "openai>=2.20.0",
+    "anthropic>=0.72.0",
+    "google-genai>=1.63.0",
+    "litellm>=1.70.0",
+    "httpx>=0.28.0",
+    "pydantic[email]==2.13.3",
+    "pyarrow>=18.0.0",
+    "huggingface_hub>=0.28.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.34.0",
+    "starlette>=0.45.0",
+    "mcp==1.30.0",
+    "freezegun==1.5.2",
+    "python-dotenv>=1.0.1",
+    "pandas>=2.2.0",
+    "requests>=2.32.0",
+    "click>=8.1.0",
+    "rich>=14.0.0",
+    "tenacity>=9.0.0",
+    "aiohttp>=3.11.0",
+    "ijson>=3.3.0",
+    "Pillow>=11.0.0",
+    "Flask>=3.1.0",
+    # MultiVerse API simulation dependencies (api_runtime/v1.1.0)
+    "bleach>=6.2.0",
+    "python-dateutil>=2.9.0.post0",
+    "email_validator>=2.2.0",
+    "thefuzz>=0.22.1",
+    "python-Levenshtein>=0.27.0",
+    "json-repair>=0.40.0",
+    "beautifulsoup4>=4.13.0",
+    "readability-lxml>=0.8.4",
+    "pymongo>=4.10.0",
+    "mongomock>=4.3.0",
+    "duckdb>=1.2.0",
+    "sqlglot[rs]>=26.0.0",
+    "nest-asyncio>=1.6.0",
+    "docstring_parser>=0.16",
+    "tzlocal>=5.2",
+    "qdrant-client>=1.13.0",
+    "Whoosh>=2.7.4",
+    "gdown>=5.2.0",
+    "openpyxl>=3.1.2",
+    "python-pptx>=0.6.21",
+    "tqdm>=4.66.0",
+    "libcst>=1.5.0",
+    "pypdf>=5.0.0",
+    "tabulate>=0.9.0",
+    "psutil>=6.1.0",
+    "jsonpath_ng>=1.7.0",
+    "phonenumbers>=8.13.0",
+    "lark>=1.2.0",
+    "polyline>=2.0.2",
+    "time-machine>=2.16.0",
+    "deepdiff>=8.0.0",
+    "wcmatch>=10.0",
+    "rfc3339_validator>=0.1.4",
+    "reportlab>=4.3.0",
+    "openapi-schema-validator>=0.6.3",
+    "cachetools>=5.5.0",
+    "markdown>=3.7",
+    "icalendar>=6.1.0",
+    "iso4217>=1.12.0",
+    "iso3166>=2.1.1",
+    "scikit-learn>=1.6.0",
+    "google-api-python-client>=2.160.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["beaker_multiverse"]
+
+[tool.hatch.build.targets.sdist]
+include = ["beaker_multiverse", "scripts", "README.md", "pyproject.toml"]
