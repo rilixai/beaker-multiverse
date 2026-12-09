@@ -7,11 +7,13 @@ import base64
 import gzip
 import json
 import os
+import random
 import secrets
 import signal
 import socket
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -20,12 +22,43 @@ import httpx
 from .data import MultiVerseCaseInput
 from .runtime import MULTIVERSE_API_VERSION, add_multiverse_to_syspath, ensure_multiverse_checkout
 
+_PORTS_LOCK = threading.Lock()
+_RESERVED_PORTS: set[int] = set()
+_PORT_BIND_ERROR_MARKERS = ("address already in use", "errno 98", "eaddrinuse")
 
-def _allocate_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        return int(sock.getsockname()[1])
+
+def _allocate_port_triple() -> tuple[int, int, int]:
+    """Reserve 3 distinct ephemeral localhost ports simultaneously (eliminates in-process TOCTOU)."""
+    with _PORTS_LOCK:
+        for _ in range(64):
+            sockets: list[socket.socket] = []
+            ports: list[int] = []
+            try:
+                for _ in range(3):
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    sock.bind(("127.0.0.1", 0))
+                    port = int(sock.getsockname()[1])
+                    sockets.append(sock)
+                    ports.append(port)
+                if len(set(ports)) == 3 and not any(p in _RESERVED_PORTS for p in ports):
+                    _RESERVED_PORTS.update(ports)
+                    return ports[0], ports[1], ports[2]
+            finally:
+                for sock in sockets:
+                    sock.close()
+    raise RuntimeError("Failed to allocate 3 distinct ephemeral localhost ports for MultiVerse server")
+
+
+def _release_ports(*ports: int) -> None:
+    with _PORTS_LOCK:
+        for port in ports:
+            if port > 0:
+                _RESERVED_PORTS.discard(port)
+
+
+def _is_port_bind_conflict(error_text: str) -> bool:
+    low = (error_text or "").lower()
+    return any(marker in low for marker in _PORT_BIND_ERROR_MARKERS)
 
 
 def _build_sanitized_sample_payload(task: MultiVerseCaseInput) -> dict[str, Any]:
@@ -104,11 +137,13 @@ class MultiVerseServerHandle:
         action_model: str = "",
         harness_type: str = "",
         startup_timeout: float = 90.0,
+        max_bind_attempts: int = 5,
     ) -> None:
         self.task = task
         self.action_model = action_model
         self.harness_type = harness_type
         self.startup_timeout = startup_timeout
+        self.max_bind_attempts = max(1, max_bind_attempts)
 
         self.multiverse_root: Path | None = None
         self.rest_port: int = 0
@@ -139,29 +174,42 @@ class MultiVerseServerHandle:
     def control_url(self) -> str:
         return f"http://127.0.0.1:{self.control_port}"
 
+    async def _stop_attempt_resources(self) -> None:
+        if self._client is not None:
+            try:
+                await self._client.aclose()
+            finally:
+                self._client = None
+        if self._process is not None:
+            try:
+                await _terminate_process_group(self._process)
+            finally:
+                self._process = None
+        if self._log_handle is not None:
+            try:
+                self._log_handle.close()
+            finally:
+                self._log_handle = None
+        _release_ports(self.rest_port, self.mcp_port, self.control_port)
+        self.rest_port = 0
+        self.mcp_port = 0
+        self.control_port = 0
+
     async def __aenter__(self) -> MultiVerseServerHandle:
         self.multiverse_root = ensure_multiverse_checkout(api_version=self.task.api_version)
         add_multiverse_to_syspath(self.multiverse_root)
 
-        self.rest_port = _allocate_free_port()
-        self.mcp_port = _allocate_free_port()
-        self.control_port = _allocate_free_port()
         self._control_token = secrets.token_hex(16)
-
         self._temp_dir = tempfile.TemporaryDirectory(prefix=f"mv-srv-{self.task.task_id[:12]}-")
         work_dir = Path(self._temp_dir.name)
         self.agent_file_root = work_dir / "agent_files"
         self.agent_file_root.mkdir(parents=True, exist_ok=True)
 
-        sample_path = work_dir / "sample.json"
-        sample_path.write_text(
-            json.dumps(_build_sanitized_sample_payload(self.task), ensure_ascii=False),
-            encoding="utf-8",
-        )
         token_path = work_dir / "control_token"
         token_path.write_text(self._control_token, encoding="utf-8")
         os.chmod(token_path, 0o600)
 
+        sample_json = json.dumps(_build_sanitized_sample_payload(self.task), ensure_ascii=False)
         api_root = self.multiverse_root / "api_runtime" / self.task.api_version / "APIs"
         env = dict(os.environ)
         existing_py = env.get("PYTHONPATH", "")
@@ -178,46 +226,60 @@ class MultiVerseServerHandle:
             env.pop("MULTIVERSE_HARNESS_TYPE", None)
         env.setdefault("LOG_LEVEL", "WARNING")
 
-        self._log_path = work_dir / "harness_server.log"
-        self._log_handle = self._log_path.open("wb")
-        cmd = [
-            sys.executable,
-            "-m",
-            "multiverse.tool_server.harness_server",
-            "--api-version",
-            self.task.api_version or MULTIVERSE_API_VERSION,
-            "--api-root",
-            str(api_root),
-            "--sample",
-            str(sample_path),
-            "--delete-sample-after-load",
-            "--control-token-file",
-            str(token_path),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(self.rest_port),
-            "--mcp-port",
-            str(self.mcp_port),
-            "--control-port",
-            str(self.control_port),
-        ]
         try:
-            self._process = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(self.multiverse_root),
-                env=env,
-                stdout=self._log_handle,
-                stderr=asyncio.subprocess.STDOUT,
-                start_new_session=True,
-            )
-            self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(60.0, connect=5.0),
-                headers={"X-Control-Token": self._control_token},
-            )
-            await self._wait_until_ready()
-            self.initial_db_state = await self.fetch_db_state()
-            return self
+            for attempt in range(1, self.max_bind_attempts + 1):
+                self.rest_port, self.mcp_port, self.control_port = _allocate_port_triple()
+                # Rewrite sample.json on every attempt because --delete-sample-after-load removes it.
+                sample_path = work_dir / "sample.json"
+                sample_path.write_text(sample_json, encoding="utf-8")
+
+                self._log_path = work_dir / f"harness_server_attempt{attempt}.log"
+                self._log_handle = self._log_path.open("wb")
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "multiverse.tool_server.harness_server",
+                    "--api-version",
+                    self.task.api_version or MULTIVERSE_API_VERSION,
+                    "--api-root",
+                    str(api_root),
+                    "--sample",
+                    str(sample_path),
+                    "--delete-sample-after-load",
+                    "--control-token-file",
+                    str(token_path),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(self.rest_port),
+                    "--mcp-port",
+                    str(self.mcp_port),
+                    "--control-port",
+                    str(self.control_port),
+                ]
+                try:
+                    self._process = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        cwd=str(self.multiverse_root),
+                        env=env,
+                        stdout=self._log_handle,
+                        stderr=asyncio.subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                    self._client = httpx.AsyncClient(
+                        timeout=httpx.Timeout(60.0, connect=5.0),
+                        headers={"X-Control-Token": self._control_token},
+                    )
+                    await self._wait_until_ready()
+                    self.initial_db_state = await self.fetch_db_state()
+                    return self
+                except RuntimeError as exc:
+                    if attempt < self.max_bind_attempts and _is_port_bind_conflict(str(exc)):
+                        await self._stop_attempt_resources()
+                        await asyncio.sleep(0.1 * attempt + random.uniform(0.02, 0.12))
+                        continue
+                    raise
+            raise RuntimeError("Exhausted port-bind retries starting MultiVerse harness_server")
         except BaseException:
             await self.close()
             raise
@@ -289,21 +351,7 @@ class MultiVerseServerHandle:
         return DiffCalculator.calculate_database_diff(self.initial_db_state, final_db_state)
 
     async def close(self) -> None:
-        if self._client is not None:
-            try:
-                await self._client.aclose()
-            finally:
-                self._client = None
-        if self._process is not None:
-            try:
-                await _terminate_process_group(self._process)
-            finally:
-                self._process = None
-        if self._log_handle is not None:
-            try:
-                self._log_handle.close()
-            finally:
-                self._log_handle = None
+        await self._stop_attempt_resources()
         if self._temp_dir is not None:
             try:
                 self._temp_dir.cleanup()

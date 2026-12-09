@@ -13,8 +13,10 @@ from typing import Any
 from beaker import Case, CaseResult, CaseScore, Check, scoring_inference_target
 from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, InternalServerError, RateLimitError
 
+from .conversation import invoke_native_chat_model
 from .data import MultiVerseExpected
-from .models import DEFAULT_MODEL, is_gpt6_model, parse_model_spec
+from .errors import SCOREABLE_TERMINATION_REASONS
+from .models import DEFAULT_SCORER_MODEL, default_verifier_temperature, parse_model_spec
 from .runtime import add_multiverse_to_syspath, ensure_multiverse_checkout
 from .server import decode_json_gz_b64
 
@@ -204,12 +206,20 @@ async def _call_scorer_llm(
     """Invoke the fixed judge model through Beaker's scoring_inference_target()."""
     target = scoring_inference_target()
     if target is None:
-        local_model = parse_model_spec(os.environ.get("BEAKER_MULTIVERSE_LOCAL_JUDGE_MODEL", DEFAULT_MODEL))
-        client = AsyncOpenAI(timeout=300.0)
-        model_id = local_model.model_id
-    else:
-        client = AsyncOpenAI(base_url=target.base_url, api_key=target.api_key, timeout=300.0)
-        model_id = target.model
+        local_model = parse_model_spec(os.environ.get("BEAKER_MULTIVERSE_LOCAL_JUDGE_MODEL", DEFAULT_SCORER_MODEL))
+        return await invoke_native_chat_model(
+            selection=local_model,
+            system_prompt=system_prompt,
+            user_prompt=prompt,
+            temperature=default_verifier_temperature(local_model.model_id),
+            timeout_seconds=300.0,
+            max_attempts=4,
+            retryable_error_cls=RuntimeError,
+            label="MultiVerse verifier",
+        )
+
+    client = AsyncOpenAI(base_url=target.base_url, api_key=target.api_key, timeout=300.0)
+    model_id = target.model
 
     messages: list[dict[str, str]] = []
     if system_prompt:
@@ -220,8 +230,9 @@ async def _call_scorer_llm(
         "model": model_id,
         "messages": messages,
     }
-    if not is_gpt6_model(model_id):
-        kwargs["temperature"] = 0.0
+    temp = default_verifier_temperature(model_id)
+    if temp is not None:
+        kwargs["temperature"] = temp
 
     last_exc: Exception | None = None
     async with client:
@@ -251,6 +262,7 @@ async def _vote_verifier(
     results: list[tuple[bool, str]] = []
 
     async def single_vote() -> tuple[bool, str]:
+        raw = ""
         for _ in range(2):
             raw = await _call_scorer_llm(prompt=prompt, system_prompt=system_prompt)
             verdict = parser(raw)
@@ -294,6 +306,18 @@ def _applicable_if_requirements(instructions: list[dict[str, Any]] | None) -> li
     return reqs
 
 
+def _expected_check_dimensions(expected: MultiVerseExpected) -> list[str]:
+    dims: list[str] = []
+    if expected.assertion_code.strip():
+        dims.append("final_assertion")
+    dims.append("dblevel")
+    if expected.reference_response.strip():
+        dims.append("final_response")
+    if _has_applicable_if_rubrics(expected.developer_instructions):
+        dims.append("instruction")
+    return dims
+
+
 async def score_multiverse_case(
     *,
     case: Case,
@@ -302,7 +326,54 @@ async def score_multiverse_case(
 ) -> CaseScore:
     """Score one MultiVerse case with official verifiers and blended objective."""
     del case_files_dir
-    mv_root = ensure_multiverse_checkout()
+    expected = MultiVerseExpected.model_validate(case.expected)
+    output = result.output if isinstance(result.output, dict) else {}
+    context = result.context if isinstance(result.context, dict) else {}
+
+    descriptions = {
+        "final_assertion": "Deterministic MultiVerse final database assertion",
+        "dblevel": "MultiVerse database-diff semantic audit",
+        "final_response": "MultiVerse final-response semantic match",
+        "instruction": "MultiVerse developer-instruction adherence check",
+    }
+
+    termination_reason = str(output.get("termination_reason") or "completed")
+    if termination_reason in SCOREABLE_TERMINATION_REASONS:
+        termination_error = str(output.get("termination_error") or termination_reason)
+        dims = _expected_check_dimensions(expected)
+        field_scores: dict[str, float] = {
+            "overall_pass": 0.0,
+            "applicable_check_rate": 0.0,
+            **{d: 0.0 for d in dims},
+        }
+        detail = f"Scored failure ({termination_reason}): {termination_error[:1500]}"
+        checks = [
+            Check(
+                name=dim_name,
+                description=descriptions.get(dim_name, dim_name),
+                verdict="fail",
+                message=detail,
+                group=expected.setting,
+            )
+            for dim_name in dims
+        ]
+        checks.append(
+            Check(
+                name="overall_pass",
+                description="All applicable MultiVerse verification checks passed",
+                verdict="fail",
+                message=f"0/{len(dims)} applicable checks passed ({detail})",
+                group=expected.setting,
+                informational=False,
+            )
+        )
+        return CaseScore(
+            objective=0.0,
+            field_scores=field_scores,
+            checks=tuple(checks),
+        )
+
+    mv_root = ensure_multiverse_checkout(api_version=expected.api_version)
     add_multiverse_to_syspath(mv_root)
 
     from multiverse.verification.evaluator import format_database_diff_for_verifier
@@ -316,10 +387,6 @@ async def score_multiverse_case(
         final_response_verifier_verdict_from_output_text,
         instruction_verifier_verdict_from_output_text,
     )
-
-    expected = MultiVerseExpected.model_validate(case.expected)
-    output = result.output if isinstance(result.output, dict) else {}
-    context = result.context if isinstance(result.context, dict) else {}
 
     db_diff = str(output.get("db_diff") or "[]")
     final_response = str(output.get("final_response") or "")
@@ -425,20 +492,14 @@ async def score_multiverse_case(
         + DEFAULT_PARTIAL_WEIGHT * applicable_check_rate
     )
 
-    field_scores: dict[str, float] = {
+    field_scores = {
         "overall_pass": overall_pass,
         "applicable_check_rate": applicable_check_rate,
     }
     for dim_name, (passed, _) in verdicts.items():
         field_scores[dim_name] = 1.0 if passed else 0.0
 
-    descriptions = {
-        "final_assertion": "Deterministic MultiVerse final database assertion",
-        "dblevel": "MultiVerse database-diff semantic audit",
-        "final_response": "MultiVerse final-response semantic match",
-        "instruction": "MultiVerse developer-instruction adherence check",
-    }
-    checks: list[Check] = [
+    checks = [
         Check(
             name=dim_name,
             description=descriptions.get(dim_name, dim_name),
@@ -455,7 +516,7 @@ async def score_multiverse_case(
             verdict="pass" if overall_pass >= 1.0 else "fail",
             message=(
                 f"{int(sum(applicable_pass_values))}/{len(applicable_pass_values)} "
-                f"applicable checks passed (termination={output.get('termination_reason', 'unknown')})"
+                f"applicable checks passed (termination={termination_reason})"
             ),
             group=expected.setting,
             informational=False,

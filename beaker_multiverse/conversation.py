@@ -1,32 +1,45 @@
-"""Harness-agnostic ST/IF/MT/MTIF episode runner with MultiVerse user simulator."""
+"""Harness-agnostic ST/IF/MT/MTIF episode runner with multi-provider MultiVerse user simulator."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import os
+import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Mapping, Protocol
 
+import httpx
 from beaker import CaseResult, RetryableCaseError, RolloutRuntime
 from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, InternalServerError, RateLimitError
 
 from .data import MultiVerseCaseInput
+from .errors import (
+    LLM_CALL_TIMEOUT_SECONDS,
+    MAX_MODEL_CALLS_ALLOWED,
+    SCOREABLE_TERMINATION_REASONS,
+    TURN_TIMEOUT_SECONDS,
+)
 from .models import (
     ModelSelection,
-    is_gpt6_model,
+    default_user_simulator_temperature,
     provider_api_key,
     provider_base_url,
     resolve_rollout_model,
     resolve_user_simulator_model,
+    supports_temperature,
 )
 from .runtime import add_multiverse_to_syspath
 from .server import MultiVerseServerHandle, encode_json_gz_b64
 from .tracing import NormalizedModelCall, replay_trace
 
-MAX_MODEL_CALLS_ALLOWED = 320
 DEFAULT_MAX_MT_TURNS = 20
 MAX_COMPRESSED_DB_B64_CHARS = 3_500_000
+
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 409, 429, 500, 502, 503, 504, 529})
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2})?))?\b")
 
 
 @dataclass
@@ -39,6 +52,36 @@ class TurnOutcome:
     termination_error: str | None = None
     extra_stats: dict[str, Any] = field(default_factory=dict)
 
+    @classmethod
+    def timeout(
+        cls,
+        error: str,
+        *,
+        model_calls: list[NormalizedModelCall] | None = None,
+        response_text: str = "",
+    ) -> TurnOutcome:
+        return cls(
+            response_text=response_text,
+            model_calls=list(model_calls or []),
+            termination_reason="turn_timeout",
+            termination_error=error[:1000],
+        )
+
+    @classmethod
+    def budget_exceeded(
+        cls,
+        error: str,
+        *,
+        model_calls: list[NormalizedModelCall] | None = None,
+        response_text: str = "",
+    ) -> TurnOutcome:
+        return cls(
+            response_text=response_text,
+            model_calls=list(model_calls or []),
+            termination_reason="model_call_budget",
+            termination_error=error[:1000],
+        )
+
 
 class HarnessSession(Protocol):
     """Per-case persistent session implemented by each harness adapter."""
@@ -48,6 +91,41 @@ class HarnessSession(Protocol):
 
     async def close(self) -> None:
         ...
+
+
+def format_js_date_string(dt: datetime) -> str:
+    """Match JavaScript `Date.prototype.toDateString()` independently of host locale/TZ."""
+    return f"{_WEEKDAYS[dt.weekday()]} {_MONTHS[dt.month - 1]} {dt.day:02d} {dt.year:04d}"
+
+
+def extract_task_date(task: MultiVerseCaseInput, *, multiverse_root: Any = None) -> str:
+    """Extract the task's simulated local date formatted like JS `toDateString()`."""
+    raw_vars = task.global_context_variables
+    if not raw_vars:
+        return ""
+    try:
+        add_multiverse_to_syspath(multiverse_root)
+        from multiverse.tool_server.simulation_time import (
+            extract_simulation_local_datetime,
+            normalize_simulation_local_datetime,
+        )
+
+        sim_dt = extract_simulation_local_datetime(raw_vars)
+        if sim_dt is not None:
+            normalized = normalize_simulation_local_datetime(sim_dt)
+            if normalized is not None:
+                return format_js_date_string(datetime.fromisoformat(normalized))
+    except Exception:  # noqa: BLE001
+        pass
+
+    match = _ISO_DATE_RE.search(str(raw_vars))
+    if match:
+        try:
+            dt = datetime.fromisoformat(match.group(1))
+            return format_js_date_string(dt)
+        except ValueError:
+            return ""
+    return ""
 
 
 def build_multiverse_prompts(
@@ -119,18 +197,196 @@ def _flatten_user_sim_dialogue(briefing: str, turns: list[tuple[str, str]]) -> s
     return f"{briefing}\n\nCONVERSATION HISTORY:\n" + "\n\n".join(blocks) + "\n\nSIMULATED USER (YOU):"
 
 
-def _make_user_sim_client(selection: ModelSelection) -> tuple[AsyncOpenAI, str]:
-    api_key = provider_api_key(selection.provider)
-    base_url = provider_base_url(selection.provider)
-    # In hosted Beaker runs, automatic provider routing proxies standard hosts even
-    # when no customer provider key is stored; AsyncOpenAI still requires a non-empty token.
+def _google_native_base_url() -> str:
+    raw = provider_base_url("google") or "https://generativelanguage.googleapis.com"
+    cleaned = raw.rstrip("/")
+    for suffix in ("/v1beta/openai", "/v1/openai", "/v1beta", "/v1"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+            break
+    return cleaned
+
+
+def _anthropic_native_base_url() -> str:
+    raw = provider_base_url("anthropic") or "https://api.anthropic.com"
+    cleaned = raw.rstrip("/")
+    if cleaned.endswith("/v1"):
+        cleaned = cleaned[:-3]
+    return cleaned
+
+
+def _extract_google_response_text(payload: Mapping[str, Any]) -> str:
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        return ""
+    first = candidates[0]
+    if not isinstance(first, Mapping):
+        return ""
+    content = first.get("content")
+    if not isinstance(content, Mapping):
+        return ""
+    parts = content.get("parts")
+    if not isinstance(parts, list):
+        return ""
+    texts: list[str] = []
+    for part in parts:
+        if not isinstance(part, Mapping):
+            continue
+        # Skip thinking parts emitted by Gemini 3.x / 4.x reasoning models.
+        if part.get("thought") is True:
+            continue
+        text = part.get("text")
+        if isinstance(text, str) and text:
+            texts.append(text)
+    return "\n".join(texts).strip()
+
+
+def _extract_anthropic_response_text(payload: Mapping[str, Any]) -> str:
+    content = payload.get("content")
+    if not isinstance(content, list):
+        return ""
+    texts = [
+        block["text"]
+        for block in content
+        if isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str)
+    ]
+    return "\n".join(texts).strip()
+
+
+async def invoke_native_chat_model(
+    *,
+    selection: ModelSelection,
+    system_prompt: str | None,
+    user_prompt: str,
+    temperature: float | None,
+    timeout_seconds: float = 180.0,
+    max_attempts: int = 4,
+    retryable_error_cls: type[Exception] = RetryableCaseError,
+    label: str = "User simulator",
+) -> str:
+    """Invoke a chat model via its provider's native endpoint (Beaker provider-proxy safe).
+
+    - `google` -> `POST https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`
+    - `anthropic` -> `POST https://api.anthropic.com/v1/messages`
+    - `openai` / `openrouter` -> `AsyncOpenAI` `/chat/completions`
+    """
+    effective_temp = temperature if (temperature is not None and supports_temperature(selection.model_id)) else None
+    api_key = provider_api_key(selection.provider) or "beaker-proxy-placeholder"
+
+    if selection.provider == "google":
+        url = f"{_google_native_base_url()}/v1beta/models/{selection.model_id}:generateContent"
+        body: dict[str, Any] = {
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        }
+        if system_prompt:
+            body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+        if effective_temp is not None:
+            body["generationConfig"] = {"temperature": effective_temp}
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        }
+        last_exc: Exception | None = None
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds, connect=15.0)) as client:
+            for attempt in range(max_attempts):
+                try:
+                    resp = await client.post(url, headers=headers, json=body)
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    last_exc = exc
+                    await asyncio.sleep(min(2.0 * (2**attempt), 20.0))
+                    continue
+
+                if resp.status_code in _TRANSIENT_HTTP_STATUSES:
+                    last_exc = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:400]}")
+                    await asyncio.sleep(min(2.0 * (2**attempt), 20.0))
+                    continue
+                if resp.status_code >= 400:
+                    raise RuntimeError(
+                        f"{label} Google API error HTTP {resp.status_code} "
+                        f"(model={selection.canonical}): {resp.text[:600]}"
+                    )
+                text = _extract_google_response_text(resp.json())
+                if text:
+                    return text
+                last_exc = RuntimeError(f"{label} Google API returned empty text (model={selection.canonical})")
+                await asyncio.sleep(min(2.0 * (2**attempt), 20.0))
+        raise retryable_error_cls(f"{label} transient Google failure after retries: {last_exc}")
+
+    if selection.provider == "anthropic":
+        url = f"{_anthropic_native_base_url()}/v1/messages"
+        body = {
+            "model": selection.model_id,
+            "max_tokens": 4096,
+            "messages": [{"role": "user", "content": user_prompt}],
+        }
+        if system_prompt:
+            body["system"] = system_prompt
+        if effective_temp is not None:
+            body["temperature"] = effective_temp
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+        }
+        last_exc = None
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds, connect=15.0)) as client:
+            for attempt in range(max_attempts):
+                try:
+                    resp = await client.post(url, headers=headers, json=body)
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    last_exc = exc
+                    await asyncio.sleep(min(2.0 * (2**attempt), 20.0))
+                    continue
+
+                if resp.status_code in _TRANSIENT_HTTP_STATUSES:
+                    last_exc = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:400]}")
+                    await asyncio.sleep(min(2.0 * (2**attempt), 20.0))
+                    continue
+                if resp.status_code >= 400:
+                    raise RuntimeError(
+                        f"{label} Anthropic API error HTTP {resp.status_code} "
+                        f"(model={selection.canonical}): {resp.text[:600]}"
+                    )
+                text = _extract_anthropic_response_text(resp.json())
+                if text:
+                    return text
+                last_exc = RuntimeError(f"{label} Anthropic API returned empty text (model={selection.canonical})")
+                await asyncio.sleep(min(2.0 * (2**attempt), 20.0))
+        raise retryable_error_cls(f"{label} transient Anthropic failure after retries: {last_exc}")
+
+    # OpenAI / OpenRouter path
     client_kwargs: dict[str, Any] = {
-        "api_key": api_key or os.environ.get("OPENAI_API_KEY") or "beaker-proxy-placeholder",
-        "timeout": 180.0,
+        "api_key": api_key,
+        "timeout": timeout_seconds,
     }
+    base_url = provider_base_url(selection.provider)
     if base_url:
         client_kwargs["base_url"] = base_url
-    return AsyncOpenAI(**client_kwargs), selection.model_id
+
+    messages: list[dict[str, str]] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": user_prompt})
+    kwargs: dict[str, Any] = {
+        "model": selection.model_id,
+        "messages": messages,
+    }
+    if effective_temp is not None:
+        kwargs["temperature"] = effective_temp
+
+    last_exc = None
+    async with AsyncOpenAI(**client_kwargs) as client:
+        for attempt in range(max_attempts):
+            try:
+                response = await client.chat.completions.create(**kwargs)
+                text = (response.choices[0].message.content or "").strip()
+                if text:
+                    return text
+                last_exc = RuntimeError(f"{label} returned empty content (model={selection.canonical})")
+            except (RateLimitError, APITimeoutError, APIConnectionError, InternalServerError) as exc:
+                last_exc = exc
+            await asyncio.sleep(min(2.0 * (2**attempt), 20.0))
+    raise retryable_error_cls(f"{label} transient failure after retries: {last_exc}")
 
 
 async def _invoke_user_simulator(
@@ -138,28 +394,23 @@ async def _invoke_user_simulator(
     selection: ModelSelection,
     system_prompt: str,
     user_prompt: str,
+    temperature: float | None = None,
 ) -> str:
-    client, model_id = _make_user_sim_client(selection)
-    kwargs: dict[str, Any] = {
-        "model": model_id,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-    }
-    if not is_gpt6_model(model_id):
-        kwargs["temperature"] = 0.0
-
-    last_exc: Exception | None = None
-    async with client:
-        for attempt in range(4):
-            try:
-                response = await client.chat.completions.create(**kwargs)
-                return (response.choices[0].message.content or "").strip()
-            except (RateLimitError, APITimeoutError, APIConnectionError, InternalServerError) as exc:
-                last_exc = exc
-                await asyncio.sleep(min(2.0 * (2**attempt), 20.0))
-    raise RetryableCaseError(f"User simulator transient failure after retries: {last_exc}")
+    resolved_temp = (
+        default_user_simulator_temperature(selection.model_id)
+        if temperature is None
+        else temperature
+    )
+    return await invoke_native_chat_model(
+        selection=selection,
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        temperature=resolved_temp,
+        timeout_seconds=180.0,
+        max_attempts=4,
+        retryable_error_cls=RetryableCaseError,
+        label="User simulator",
+    )
 
 
 def _build_execution_trace_json(
@@ -208,6 +459,28 @@ def _build_execution_trace_json(
     return json.dumps({"format": "multiverse.execution_trace.v1", "messages": messages}, indent=2, default=str)
 
 
+async def _run_single_turn(
+    *,
+    session: HarnessSession,
+    user_message: str,
+    turn_index: int,
+    remaining_calls: int,
+    turn_timeout_seconds: float,
+) -> TurnOutcome:
+    if hasattr(session, "remaining_model_calls"):
+        setattr(session, "remaining_model_calls", max(1, remaining_calls))
+    outer_timeout = turn_timeout_seconds + 30.0
+    try:
+        return await asyncio.wait_for(
+            session.send_turn(user_message, turn_index=turn_index),
+            timeout=outer_timeout,
+        )
+    except TimeoutError:
+        return TurnOutcome.timeout(
+            f"Agent turn {turn_index} exceeded outer {turn_timeout_seconds:.0f}s deadline"
+        )
+
+
 async def run_multiverse_episode(
     *,
     task: MultiVerseCaseInput,
@@ -217,6 +490,8 @@ async def run_multiverse_episode(
     harness_name: str,
     extra: Mapping[str, Any] | None = None,
     max_mt_turns: int = DEFAULT_MAX_MT_TURNS,
+    max_model_calls: int = MAX_MODEL_CALLS_ALLOWED,
+    turn_timeout_seconds: float = TURN_TIMEOUT_SECONDS,
 ) -> CaseResult:
     """Execute one ST/IF/MT/MTIF MultiVerse task against a live harness session."""
     add_multiverse_to_syspath(server.multiverse_root)
@@ -227,6 +502,8 @@ async def run_multiverse_episode(
 
     rollout_selection = resolve_rollout_model(runtime.model, extra=extra)
     user_sim_selection = resolve_user_simulator_model(extra=extra)
+    raw_user_sim_temp = (extra or {}).get("user_simulator_temperature")
+    user_sim_temp = float(raw_user_sim_temp) if isinstance(raw_user_sim_temp, (int, float)) else None
     system_prompt, initial_user_prompt = build_multiverse_prompts(
         task, model_name=rollout_selection.model_id
     )
@@ -248,18 +525,31 @@ async def run_multiverse_episode(
             "setting": task.setting,
             "harness": harness_name,
             "model": rollout_selection.canonical,
+            "user_simulator_model": user_sim_selection.canonical,
             "services": task.available_services,
         },
     ) as stage:
         if not task.is_multiturn:
             t0 = loop.time()
-            outcome = await session.send_turn(initial_user_prompt, turn_index=0)
+            outcome = await _run_single_turn(
+                session=session,
+                user_message=initial_user_prompt,
+                turn_index=0,
+                remaining_calls=max_model_calls,
+                turn_timeout_seconds=turn_timeout_seconds,
+            )
             total_rollout_ms += (loop.time() - t0) * 1000.0
             all_model_calls.extend(outcome.model_calls)
             total_model_calls += max(len(outcome.model_calls), 1)
             final_response = outcome.response_text
             termination_reason = outcome.termination_reason
             termination_error = outcome.termination_error
+            if total_model_calls > max_model_calls and termination_reason == "completed":
+                termination_reason = "model_call_budget"
+                termination_error = (
+                    f"{harness_name} exceeded MAX_MODEL_CALLS_ALLOWED "
+                    f"({max_model_calls}): used {total_model_calls}"
+                )
             dialogue_turns.append(
                 {
                     "user": initial_user_prompt,
@@ -282,12 +572,22 @@ async def run_multiverse_episode(
             next_user_msg = initial_user_prompt
 
             for turn_idx in range(max_mt_turns):
-                if total_model_calls >= MAX_MODEL_CALLS_ALLOWED:
-                    termination_reason = "max_model_calls_exceeded"
+                if total_model_calls >= max_model_calls:
+                    termination_reason = "model_call_budget"
+                    termination_error = (
+                        f"{harness_name} reached MAX_MODEL_CALLS_ALLOWED "
+                        f"({max_model_calls}) before turn {turn_idx}"
+                    )
                     break
 
                 t0 = loop.time()
-                outcome = await session.send_turn(next_user_msg, turn_index=turn_idx)
+                outcome = await _run_single_turn(
+                    session=session,
+                    user_message=next_user_msg,
+                    turn_index=turn_idx,
+                    remaining_calls=max_model_calls - total_model_calls,
+                    turn_timeout_seconds=turn_timeout_seconds,
+                )
                 total_rollout_ms += (loop.time() - t0) * 1000.0
 
                 all_model_calls.extend(outcome.model_calls)
@@ -311,7 +611,14 @@ async def run_multiverse_episode(
                         ],
                     }
                 )
-                if outcome.termination_reason != "completed":
+                if total_model_calls > max_model_calls and termination_reason == "completed":
+                    termination_reason = "model_call_budget"
+                    termination_error = (
+                        f"{harness_name} exceeded MAX_MODEL_CALLS_ALLOWED "
+                        f"({max_model_calls}): used {total_model_calls}"
+                    )
+                    break
+                if termination_reason != "completed":
                     break
 
                 # Query reticent user simulator (strictly outside candidate trace & rollout timer)
@@ -321,6 +628,7 @@ async def run_multiverse_episode(
                     selection=user_sim_selection,
                     system_prompt=USER_GOALS_USER_SIMULATOR_SYSTEM_PROMPT,
                     user_prompt=flattened,
+                    temperature=user_sim_temp,
                 )
                 if not sim_reply or "</completed>" in sim_reply:
                     break
@@ -344,6 +652,7 @@ async def run_multiverse_episode(
             "setting": task.setting,
             "harness": harness_name,
             "model": rollout_selection.canonical,
+            "user_simulator_model": user_sim_selection.canonical,
             "final_response": final_response[:32000],
             "turns": len(dialogue_turns),
             "num_model_calls": total_model_calls,
@@ -378,3 +687,19 @@ async def run_multiverse_episode(
             output_kind="record",
             context=context,
         )
+
+
+__all__ = [
+    "DEFAULT_MAX_MT_TURNS",
+    "HarnessSession",
+    "LLM_CALL_TIMEOUT_SECONDS",
+    "MAX_MODEL_CALLS_ALLOWED",
+    "SCOREABLE_TERMINATION_REASONS",
+    "TURN_TIMEOUT_SECONDS",
+    "TurnOutcome",
+    "build_multiverse_prompts",
+    "extract_task_date",
+    "format_js_date_string",
+    "invoke_native_chat_model",
+    "run_multiverse_episode",
+]
