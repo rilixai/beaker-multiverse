@@ -12,8 +12,10 @@ from beaker_multiverse.server import (
     MultiVerseServerHandle,
     _RESERVED_PORTS,
     _allocate_port_triple,
+    _build_sanitized_sample_payload,
     _is_port_bind_conflict,
     _release_ports,
+    _rewrite_content_runtime_paths,
 )
 
 
@@ -87,3 +89,50 @@ async def test_server_retries_on_errno98_and_rewrites_sample_json(tmp_path: Path
             assert all(p in _RESERVED_PORTS for p in active_ports)
 
     assert all(p not in _RESERVED_PORTS for p in active_ports)
+
+
+def test_rewrite_content_runtime_paths_rewrites_existing_subdirs(tmp_path: Path):
+    dbs_dir = tmp_path / "DBs"
+    schemas_dir = tmp_path / "Schemas"
+    dbs_dir.mkdir()
+    schemas_dir.mkdir()
+
+    setup_code = (
+        "contacts.SimulationEngine.db.load_state('/content/DBs/ContactsDefaultDB.json')\n"
+        "p = os.path.join('/content/DBs', 'Other.json')\n"
+        's = "/content/Schemas/contacts.json"\n'
+        "absent = '/content/WS_DATA/file.txt'\n"
+        "lookalike = '/content/DBs_backup/ContactsDefaultDB.json'\n"
+    )
+    rewritten = _rewrite_content_runtime_paths(setup_code, tmp_path)
+
+    assert f"load_state('{dbs_dir}/ContactsDefaultDB.json')" in rewritten
+    assert f"os.path.join('{dbs_dir}', 'Other.json')" in rewritten
+    assert f'"{schemas_dir}/contacts.json"' in rewritten
+    assert "'/content/WS_DATA/file.txt'" in rewritten
+    assert "'/content/DBs_backup/ContactsDefaultDB.json'" in rewritten
+    assert _rewrite_content_runtime_paths(setup_code, None) == setup_code
+
+
+def test_build_sanitized_sample_payload_rewrites_colab_db_paths(tmp_path: Path):
+    runtime_dir = tmp_path / "api_runtime" / "v1.1.0"
+    dbs_dir = runtime_dir / "DBs"
+    dbs_dir.mkdir(parents=True)
+
+    task = MultiVerseCaseInput(
+        task_id="MT_2jjezgq7mtjl2p4cccpg49uoq2qkzmgn",
+        setting="MT",
+        query="Check contacts",
+        available_services=["contacts"],
+        setup_code="contacts.SimulationEngine.db.load_state('/content/DBs/ContactsDefaultDB.json')",
+        install_dependencies_and_clone_repos_code="ls /content/DBs/ContactsDefaultDB.json",
+    )
+
+    payload = _build_sanitized_sample_payload(task, runtime_dir=runtime_dir)
+    init = payload["environment_config"]["initialization"]
+    assert init["setup_code"] == f"contacts.SimulationEngine.db.load_state('{dbs_dir}/ContactsDefaultDB.json')"
+    assert init["install_dependencies_and_clone_repos_code"] == f"ls {dbs_dir}/ContactsDefaultDB.json"
+
+    # Backward-compatible when runtime_dir is omitted
+    raw_payload = _build_sanitized_sample_payload(task)
+    assert raw_payload["environment_config"]["initialization"]["setup_code"] == task.setup_code

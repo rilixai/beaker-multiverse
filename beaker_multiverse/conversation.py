@@ -413,6 +413,73 @@ async def _invoke_user_simulator(
     )
 
 
+def _extract_visible_assistant_text(output_message: Mapping[str, Any] | None) -> str:
+    """Extract visible assistant narration from output_message without internal reasoning/CoT."""
+    if not isinstance(output_message, Mapping):
+        return ""
+    content = output_message.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        texts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                stripped = item.strip()
+                if stripped:
+                    texts.append(stripped)
+            elif isinstance(item, Mapping):
+                item_type = str(item.get("type") or "").lower()
+                if item_type in ("thinking", "reasoning", "thought") or item.get("thought") is True:
+                    continue
+                text = item.get("text")
+                if isinstance(text, str) and text.strip():
+                    texts.append(text.strip())
+        return "\n".join(texts).strip()
+    return ""
+
+
+def _serialize_turn_model_calls(model_calls: list[NormalizedModelCall]) -> list[dict[str, Any]]:
+    """Preserve per-model-call visible narration alongside its tool calls for execution_trace."""
+    serialized: list[dict[str, Any]] = []
+    for mc in model_calls:
+        serialized.append(
+            {
+                "text": _extract_visible_assistant_text(mc.output_message),
+                "tool_calls": [
+                    {
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                        "call_id": tc.call_id,
+                        "output": tc.output,
+                    }
+                    for tc in mc.tool_calls
+                ],
+            }
+        )
+    return serialized
+
+
+def _append_tool_parts(parts: list[dict[str, Any]], tool_calls: list[Mapping[str, Any]]) -> None:
+    for tool in tool_calls:
+        parts.append(
+            {
+                "type": "tool_call",
+                "tool_name": tool["name"],
+                "arguments": tool["arguments"],
+                "tool_call_id": tool.get("call_id"),
+            }
+        )
+        if tool.get("output") is not None:
+            parts.append(
+                {
+                    "type": "tool_result",
+                    "tool_name": tool["name"],
+                    "tool_call_id": tool.get("call_id"),
+                    "output": str(tool["output"])[:4000],
+                }
+            )
+
+
 def _build_execution_trace_json(
     *,
     dialogue_turns: list[dict[str, Any]],
@@ -420,32 +487,37 @@ def _build_execution_trace_json(
 ) -> str:
     """Build a compact JSON execution trace consumed by the instruction-following verifier."""
     messages: list[dict[str, Any]] = []
+    has_any_tool_calls = False
     for turn in dialogue_turns:
         messages.append({"role": "user", "text": turn["user"]})
         parts: list[dict[str, Any]] = []
-        for tool in turn.get("tool_calls", []):
-            parts.append(
-                {
-                    "type": "tool_call",
-                    "tool_name": tool["name"],
-                    "arguments": tool["arguments"],
-                    "tool_call_id": tool.get("call_id"),
-                }
-            )
-            if tool.get("output") is not None:
-                parts.append(
-                    {
-                        "type": "tool_result",
-                        "tool_name": tool["name"],
-                        "tool_call_id": tool.get("call_id"),
-                        "output": str(tool["output"])[:4000],
-                    }
+        final_text = (turn.get("assistant") or "").strip()
+        turn_model_calls = turn.get("model_calls")
+        if turn_model_calls:
+            last_idx = len(turn_model_calls) - 1
+            for idx, mc in enumerate(turn_model_calls):
+                mc_text = (
+                    mc.get("text")
+                    if isinstance(mc.get("text"), str)
+                    else _extract_visible_assistant_text(mc.get("output_message"))
                 )
+                mc_text = (mc_text or "").strip()
+                if mc_text and not (idx == last_idx and mc_text == final_text):
+                    parts.append({"type": "text", "text": mc_text})
+                mc_tools = mc.get("tool_calls") or []
+                if mc_tools:
+                    has_any_tool_calls = True
+                    _append_tool_parts(parts, mc_tools)
+        else:
+            turn_tools = turn.get("tool_calls") or []
+            if turn_tools:
+                has_any_tool_calls = True
+                _append_tool_parts(parts, turn_tools)
         if turn.get("assistant"):
             parts.append({"type": "text", "text": turn["assistant"]})
         messages.append({"role": "assistant", "parts": parts})
 
-    if not any(turn.get("tool_calls") for turn in dialogue_turns) and trusted_call_log:
+    if not has_any_tool_calls and trusted_call_log:
         server_calls = [
             {
                 "tool_name": c.get("tool_name") or c.get("name"),
@@ -554,6 +626,7 @@ async def run_multiverse_episode(
                 {
                     "user": initial_user_prompt,
                     "assistant": outcome.response_text,
+                    "model_calls": _serialize_turn_model_calls(outcome.model_calls),
                     "tool_calls": [
                         {
                             "name": tc.name,
@@ -599,6 +672,7 @@ async def run_multiverse_episode(
                     {
                         "user": next_user_msg,
                         "assistant": outcome.response_text,
+                        "model_calls": _serialize_turn_model_calls(outcome.model_calls),
                         "tool_calls": [
                             {
                                 "name": tc.name,

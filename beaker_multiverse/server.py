@@ -8,6 +8,7 @@ import gzip
 import json
 import os
 import random
+import re
 import secrets
 import signal
 import socket
@@ -25,6 +26,23 @@ from .runtime import MULTIVERSE_API_VERSION, add_multiverse_to_syspath, ensure_m
 _PORTS_LOCK = threading.Lock()
 _RESERVED_PORTS: set[int] = set()
 _PORT_BIND_ERROR_MARKERS = ("address already in use", "errno 98", "eaddrinuse")
+_CONTENT_RUNTIME_SUBDIRS = ("DBs", "Schemas", "WS_DATA")
+
+
+def _rewrite_content_runtime_paths(code: str, runtime_dir: Path | None) -> str:
+    """Rewrite hardcoded `/content/{DBs,Schemas,WS_DATA}` paths to the extracted runtime dir."""
+    if not code or runtime_dir is None:
+        return code
+    rewritten = code
+    for subdir in _CONTENT_RUNTIME_SUBDIRS:
+        target_dir = runtime_dir / subdir
+        if target_dir.is_dir():
+            rewritten = re.sub(
+                rf"/content/{subdir}(?=/|['\"\s]|$)",
+                lambda _, target=str(target_dir): target,
+                rewritten,
+            )
+    return rewritten
 
 
 def _allocate_port_triple() -> tuple[int, int, int]:
@@ -61,12 +79,18 @@ def _is_port_bind_conflict(error_text: str) -> bool:
     return any(marker in low for marker in _PORT_BIND_ERROR_MARKERS)
 
 
-def _build_sanitized_sample_payload(task: MultiVerseCaseInput) -> dict[str, Any]:
+def _build_sanitized_sample_payload(
+    task: MultiVerseCaseInput,
+    *,
+    runtime_dir: Path | None = None,
+) -> dict[str, Any]:
     """Build the minimal sample JSON accepted by harness_server.py without answer keys."""
-    init_block: dict[str, Any] = {"setup_code": task.setup_code}
+    setup_code = _rewrite_content_runtime_paths(task.setup_code, runtime_dir)
+    init_block: dict[str, Any] = {"setup_code": setup_code}
     if task.install_dependencies_and_clone_repos_code:
-        init_block["install_dependencies_and_clone_repos_code"] = (
-            task.install_dependencies_and_clone_repos_code
+        init_block["install_dependencies_and_clone_repos_code"] = _rewrite_content_runtime_paths(
+            task.install_dependencies_and_clone_repos_code,
+            runtime_dir,
         )
     env_config: dict[str, Any] = {
         "available_services": [{"connector": svc} for svc in task.available_services],
@@ -209,8 +233,13 @@ class MultiVerseServerHandle:
         token_path.write_text(self._control_token, encoding="utf-8")
         os.chmod(token_path, 0o600)
 
-        sample_json = json.dumps(_build_sanitized_sample_payload(self.task), ensure_ascii=False)
-        api_root = self.multiverse_root / "api_runtime" / self.task.api_version / "APIs"
+        api_version = self.task.api_version or MULTIVERSE_API_VERSION
+        runtime_dir = self.multiverse_root / "api_runtime" / api_version
+        sample_json = json.dumps(
+            _build_sanitized_sample_payload(self.task, runtime_dir=runtime_dir),
+            ensure_ascii=False,
+        )
+        api_root = runtime_dir / "APIs"
         env = dict(os.environ)
         existing_py = env.get("PYTHONPATH", "")
         py_parts = [str(self.multiverse_root), str(self.multiverse_root / "cli")]

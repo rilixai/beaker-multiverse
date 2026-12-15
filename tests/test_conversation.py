@@ -13,7 +13,9 @@ from beaker import RetryableCaseError
 
 from beaker_multiverse.conversation import (
     TurnOutcome,
+    _build_execution_trace_json,
     _invoke_user_simulator,
+    _serialize_turn_model_calls,
     extract_task_date,
     format_js_date_string,
     invoke_native_chat_model,
@@ -408,4 +410,146 @@ async def test_run_multiverse_episode_enforces_st_and_mt_budget_and_default_user
             ModelSelection("google", "gemini-3.6-flash"),
             ModelSelection("google", "gemini-3.6-flash"),
         ]
+
+
+def test_execution_trace_preserves_intermediate_narration_case_0152():
+    from beaker_multiverse.tracing import NormalizedModelCall, NormalizedToolCall
+
+    model_calls = [
+        NormalizedModelCall(
+            provider="openai",
+            model="gpt-6.1-sol",
+            output_message={"role": "assistant", "content": ""},
+            tool_calls=[
+                NormalizedToolCall(
+                    name="gridwell_mail_list_messages",
+                    arguments={"q": "FastPort"},
+                    call_id="call_1",
+                    output='{"messages": [{"id": "m1"}]}',
+                )
+            ],
+        ),
+        NormalizedModelCall(
+            provider="openai",
+            model="gpt-6.1-sol",
+            output_message={
+                "role": "assistant",
+                "content": "Here’s your call reference:\n\n**Shipment — FastPort Logistics, tracking `FP-8842-NYC`**",
+                "reasoning_content": "hidden chain of thought must never appear",
+            },
+            tool_calls=[
+                NormalizedToolCall(
+                    name="phone_make_call",
+                    arguments={"recipient_phone_number": "(347) 555-0164"},
+                    call_id="call_2",
+                    output='{"status": "completed"}',
+                )
+            ],
+        ),
+        NormalizedModelCall(
+            provider="openai",
+            model="gpt-6.1-sol",
+            output_message={"role": "assistant", "content": ""},
+            tool_calls=[
+                NormalizedToolCall(
+                    name="finish",
+                    arguments={"message": "Placed the call to Nadia Reinholt at (347) 555-0164. Your tracking details are above for reference."},
+                    call_id="call_3",
+                    output="Placed the call to Nadia Reinholt at (347) 555-0164. Your tracking details are above for reference.",
+                )
+            ],
+        ),
+    ]
+    final_resp = "Placed the call to Nadia Reinholt at (347) 555-0164. Your tracking details are above for reference."
+    trace_json = _build_execution_trace_json(
+        dialogue_turns=[
+            {
+                "user": "USER_QUERY:\nCall Nadia and summarize tracking details.",
+                "assistant": final_resp,
+                "model_calls": _serialize_turn_model_calls(model_calls),
+            }
+        ],
+        trusted_call_log=[],
+    )
+    parsed = json.loads(trace_json)
+    assert parsed["format"] == "multiverse.execution_trace.v1"
+    asst_parts = parsed["messages"][1]["parts"]
+
+    # Verify exact chronological order: mail call -> intermediate text -> phone call -> finish -> final text
+    part_summary = [(p["type"], p.get("tool_name") or p.get("text")) for p in asst_parts]
+    assert part_summary == [
+        ("tool_call", "gridwell_mail_list_messages"),
+        ("tool_result", "gridwell_mail_list_messages"),
+        ("text", "Here’s your call reference:\n\n**Shipment — FastPort Logistics, tracking `FP-8842-NYC`**"),
+        ("tool_call", "phone_make_call"),
+        ("tool_result", "phone_make_call"),
+        ("tool_call", "finish"),
+        ("tool_result", "finish"),
+        ("text", final_resp),
+    ]
+    assert "hidden chain of thought" not in trace_json
+
+
+def test_execution_trace_deduplicates_final_text_skips_cot_and_keeps_legacy_compat():
+    from beaker_multiverse.tracing import NormalizedModelCall, NormalizedToolCall
+
+    # 1. Final call content matching turn["assistant"] must not be duplicated, and thinking blocks must be skipped
+    model_calls = [
+        NormalizedModelCall(
+            provider="anthropic",
+            model="claude-opus-5-5",
+            output_message={
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "text": "secret reasoning"},
+                    {"type": "text", "text": "Checking calendar first.", "thought": False},
+                    {"type": "text", "text": "gemini thought", "thought": True},
+                ],
+            },
+            tool_calls=[
+                NormalizedToolCall(name="calendar_list", arguments={}, call_id="c1", output="[]"),
+            ],
+        ),
+        NormalizedModelCall(
+            provider="anthropic",
+            model="claude-opus-5-5",
+            output_message={"role": "assistant", "content": "All set for Tuesday."},
+            tool_calls=[],
+        ),
+    ]
+    trace_json = _build_execution_trace_json(
+        dialogue_turns=[
+            {
+                "user": "USER_QUERY:\nCheck calendar",
+                "assistant": "All set for Tuesday.",
+                "model_calls": _serialize_turn_model_calls(model_calls),
+            }
+        ],
+        trusted_call_log=[],
+    )
+    parsed = json.loads(trace_json)
+    text_parts = [p["text"] for p in parsed["messages"][1]["parts"] if p["type"] == "text"]
+    assert text_parts == ["Checking calendar first.", "All set for Tuesday."]
+    assert "secret reasoning" not in trace_json
+    assert "gemini thought" not in trace_json
+
+    # 2. Legacy callers passing only turn["tool_calls"] (no "model_calls") stay backward-compatible
+    legacy_json = _build_execution_trace_json(
+        dialogue_turns=[
+            {
+                "user": "USER_QUERY:\nHi",
+                "assistant": "Done.",
+                "tool_calls": [
+                    {"name": "contacts_search", "arguments": {"q": "Alice"}, "call_id": "t1", "output": "ok"}
+                ],
+            }
+        ],
+        trusted_call_log=[],
+    )
+    legacy_parsed = json.loads(legacy_json)
+    assert [(p["type"], p.get("tool_name") or p.get("text")) for p in legacy_parsed["messages"][1]["parts"]] == [
+        ("tool_call", "contacts_search"),
+        ("tool_result", "contacts_search"),
+        ("text", "Done."),
+    ]
 
